@@ -58,7 +58,9 @@
   Диагональ добавляется в файл S-параметров вспомогательным скриптом merge_diag.py (строки с
   ant_j = ant_i).
 
-Опорные модели для сравнения: линейная регрессия 20 lg|S| (МНК с тем же порогом) по признакам пары --
+Опорные модели для сравнения: линейная зависимость 20 lg|S| от всех параметров решетки (x, y, th
+всех антенн; при числе коэффициентов больше числа обучающих конфигураций -- МНК-решение с
+наименьшей нормой) и от параметров пары (x, y, th двух антенн) -- обе отдельно для каждой пары {i, j}; линейная регрессия 20 lg|S| (МНК с тем же порогом) по признакам пары --
 10 lg r, r / lambda, смещения моделей, гармоники диаграмм cos/sin(n alpha) до LINREG_HARMONICS
 (alpha -- направление на партнера в осях антенны) и cos(n (th_i - th_j)); подгонка уровня по 1/r;
 A - B * 10 lg r. Регрессия в дБ: произведение диаграмм и степенной закон спадания становятся суммой,
@@ -135,7 +137,7 @@ CV_FOLDS = 3                 # блоков кросс-валидации (по 
 N_RESTARTS = 6               # случайных стартов на нулевом порядке
 CV_RESTARTS = 2              # то же при кросс-валидации
 MAX_ITER = 100               # итераций Левенберга-Марквардта на одну подгонку
-LINREG_DB = True             # линейная регрессия (опорная модель) по S в дБ; False -- по |S| (хуже, для сравнения)
+LINREG_DB = True             # линейные опорные модели по S в дБ; False -- по |S| (хуже, для сравнения)
 LINREG_HARMONICS = 2         # гармоники диаграмм в линейной регрессии (cos/sin до n-й)
 Z_MODEL = True               # модель через полную матрицу импедансов (переотражения, сильные связи);
                              # обучается после модели прямой связи и стартует от нее
@@ -1656,25 +1658,72 @@ def linreg_baseline(obs, model_of, sgn, lam, thr, train_mask, in_db=True, H=None
     H = LINREG_HARMONICS if H is None else H
     X = linreg_features(obs, model_of, sgn, lam, H)
     y = obs["S_ij_dB"].to_numpy(float)
-    if in_db:
-        t, t_thr = y, thr
-    else:
-        t, t_thr = 10 ** (y / 20), 10 ** (thr / 20)
-    Xt, tt = X[train_mask], t[train_mask]
+    t, t_thr = (y, thr) if in_db else (10 ** (y / 20), 10 ** (thr / 20))
+    p = censored_lstsq(X[train_mask], t[train_mask], t_thr, X)
+    return p if in_db else 20 * np.log10(np.maximum(p, 1e-6))
+
+
+def censored_lstsq(Xt, tt, t_thr, Xp):
+    """Линейный МНК с порогом: строки с tt < t_thr штрафуются, только если предсказание выше порога
+    (выпуклая задача, метод активных множеств). -> предсказания для Xp."""
     sc = np.maximum(np.abs(Xt).max(axis=0), 1e-12)          # масштаб столбцов -- для обусловленности
     Xs = Xt / sc
     above = tt >= t_thr
     act = above.copy()
-    b = np.zeros(X.shape[1])
-    for _ in range(50):                                      # активные множества: выпуклая задача
-        target = np.where(above, tt, t_thr)
-        b = np.linalg.lstsq(Xs[act], target[act], rcond=None)[0]
+    b = np.zeros(Xt.shape[1])
+    for _ in range(50):
+        if act.any():
+            b = np.linalg.lstsq(Xs[act], np.where(above, tt, t_thr)[act], rcond=None)[0]
         new = above | (Xs @ b > t_thr)
         if np.array_equal(new, act):
             break
         act = new
-    p = (X / sc) @ b
+    return (Xp / sc) @ b
+
+
+def linear_all_baseline(obs, geometry, thr, train_mask, in_db=True):
+    """Линейная зависимость от всех параметров решетки, отдельно для каждой пары антенн {i, j}:
+    S = c0 + sum_a (c_xa x_a + c_ya y_a + c_tha th_a), a -- все антенны (3N + 1 коэффициент).
+    МНК; если обучающих конфигураций меньше числа коэффициентов -- решение с наименьшей нормой
+    (обучающие точки воспроизводятся точно). -> предсказания в дБ."""
+    pools = obs["pool"].to_numpy()
+    n_ant = next(iter(geometry.values()))[1].shape[1]
+    F = np.empty((len(obs), 3 * n_ant + 1))
+    F[:, 0] = 1.0
+    for pid, (row_of, GX, GY, GT) in geometry.items():
+        m = pools == pid
+        if m.any():
+            r = obs.loc[m, "eval_id"].map(row_of).to_numpy()
+            F[m, 1:] = np.hstack([GX[r], GY[r], GT[r]])
+    return _per_pair_fit(obs, F, thr, train_mask, in_db)
+
+
+def _per_pair_fit(obs, X, thr, train_mask, in_db):
+    """Отдельный линейный МНК с порогом для каждой пары {i, j} по признакам X (строки obs)."""
+    i, j = obs["i"].to_numpy(), obs["j"].to_numpy()
+    y = obs["S_ij_dB"].to_numpy(float)
+    t, t_thr = (y, thr) if in_db else (10 ** (y / 20), 10 ** (thr / 20))
+    key = np.minimum(i, j) * (max(i.max(), j.max()) + 1) + np.maximum(i, j)
+    p = np.full(len(obs), np.nan)
+    order = np.argsort(key, kind="stable")
+    for rows in np.split(order, np.flatnonzero(np.diff(key[order])) + 1):
+        trr = rows[train_mask[rows]]
+        if len(trr):
+            p[rows] = censored_lstsq(X[trr], t[trr], t_thr, X[rows])
+    p = np.where(np.isnan(p), t_thr, p)
     return p if in_db else 20 * np.log10(np.maximum(p, 1e-6))
+
+
+def linear_param_baseline(obs, thr, train_mask, in_db=True):
+    """Линейная зависимость от параметров пары, отдельно для каждой пары антенн {i, j}:
+    S = c0 + c1 x_lo + c2 y_lo + c3 th_lo + c4 x_hi + c5 y_hi + c6 th_hi  (lo < hi -- номера антенн;
+    координаты в мм и углы в градусах -- как в файле геометрии). -> предсказания в дБ."""
+    i, j = obs["i"].to_numpy(), obs["j"].to_numpy()
+    sw = i > j
+    pick = lambda a, b: np.where(sw, obs[b].to_numpy(float), obs[a].to_numpy(float))
+    X = np.column_stack([np.ones(len(obs)), pick("xi", "xj"), pick("yi", "yj"), pick("thi", "thj"),
+                         pick("xj", "xi"), pick("yj", "yi"), pick("thj", "thi")])
+    return _per_pair_fit(obs, X, thr, train_mask, in_db)
 
 
 def distance_baseline(r, y, thr, train_mask, free_slope):
@@ -2070,7 +2119,9 @@ def run(obs, diag, models, model_of, freq, tag, rng, geometry, n_ant):
     # 4. Предсказания и ошибки
     print("  Ошибки (обучение / тест), взаимные S_ij:")
     pred_lin = linreg_baseline(obs, model_of, sgn, lam, THRESHOLD_DB, tr, LINREG_DB)
-    for name, pred in [(f"линейная регрессия, {'дБ' if LINREG_DB else '|S|'}", pred_lin),
+    for name, pred in [("линейно по всем x, y, th", linear_all_baseline(obs, geometry, THRESHOLD_DB, tr, LINREG_DB)),
+                       ("линейно по x, y, th пары", linear_param_baseline(obs, THRESHOLD_DB, tr, LINREG_DB)),
+                       (f"линейная регрессия, {'дБ' if LINREG_DB else '|S|'}", pred_lin),
                        ("1/r, подгонка уровня", distance_baseline(r, y, THRESHOLD_DB, tr, False)),
                        ("A - B*10lg r", distance_baseline(r, y, THRESHOLD_DB, tr, True))]:
         print(f"    {name:<26} обуч.: {fmt(metrics(y[tr], pred[tr], THRESHOLD_DB))}")
