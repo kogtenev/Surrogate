@@ -2184,8 +2184,9 @@ def run(obs, diag, models, model_of, freq, tag, rng, geometry, n_ant):
             "zmodel": zmodel, "zeta": zeta, "use_z": use_z, "sgn": sgn, "k": k, "timing": timing, "order": order}
 
 
-def save_model(path, model, models, model_of, labels, sgn, k, freq, zeta=None):
-    np.savez(path, order=model.order, theta_sign=sgn, k_per_mm=k, freq_GHz=freq,
+def save_model(path, model, models, model_of, labels, sgn, k, freq, zeta=None, **extra):
+    """Веса модели в .npz (восстановление -- load_model). extra -- дополнительные поля."""
+    np.savez(path, order=model.order, theta_sign=sgn, k_per_mm=k, freq_GHz=freq, freq_idx=FREQ_IDX, **extra,
              model_kind="direct" if zeta is None else "z", zeta=np.array([]) if zeta is None else zeta,
              antenna_labels=np.array(labels), antenna_model=model_of,
              model_names=np.array([m.name for m in models]),
@@ -2193,6 +2194,44 @@ def save_model(path, model, models, model_of, labels, sgn, k, freq, zeta=None):
              coefficients=np.array([c for c in model.C], dtype=object),
              basis=np.array([list(a) + [mm] for a, mm in BASIS]),
              ground_plane_depth_mm=np.nan if GROUND_PLANE_DEPTH_MM is None else GROUND_PLANE_DEPTH_MM)
+
+
+def load_model(path):
+    """Модель из .npz (save_model) -> dict: model, zeta (None -- прямая связь), models (полюсы в собственных
+    осях), model_of, labels, sgn, k, freq_GHz, freq_idx, order, ground_plane_depth_mm, extra (прочие поля)."""
+    d = np.load(path, allow_pickle=True)
+    basis = np.array([list(a) + [mm] for a, mm in BASIS])
+    if not np.array_equal(np.asarray(d["basis"]), basis):
+        raise SystemExit(f"{path}: базис мультиполей в файле не совпадает с train_surrogate.py")
+    models = [AntennaModel(str(nm), np.asarray(p, float).reshape(-1, 3))
+              for nm, p in zip(d["model_names"], d["poles_local_mm"])]
+    model = Model(int(d["order"]), [m.n for m in models])
+    model.C = [np.asarray(c, complex).reshape(m.n, NB) for c, m in zip(d["coefficients"], models)]
+    gp = float(d["ground_plane_depth_mm"])
+    known = {"order", "theta_sign", "k_per_mm", "freq_GHz", "freq_idx", "model_kind", "zeta", "antenna_labels",
+             "antenna_model", "model_names", "poles_local_mm", "coefficients", "basis", "ground_plane_depth_mm"}
+    return {"model": model, "zeta": np.asarray(d["zeta"], complex) if str(d["model_kind"]) == "z" else None,
+            "models": models, "model_of": np.asarray(d["antenna_model"], int),
+            "labels": [str(v) for v in d["antenna_labels"]], "sgn": int(d["theta_sign"]),
+            "k": float(d["k_per_mm"]), "freq_GHz": float(d["freq_GHz"]),
+            "freq_idx": int(d["freq_idx"]) if "freq_idx" in d.files else None, "order": int(d["order"]),
+            "ground_plane_depth_mm": None if np.isnan(gp) else gp,
+            "extra": {key: d[key] for key in d.files if key not in known}}
+
+
+def predict_configuration(M, positions):
+    """S (N, N) complex одной конфигурации: positions (N, 3) -- x мм, y мм, угол град (порядок -- как в
+    геометрии обучения). M -- из load_model. У модели прямой связи диагональ -- NaN."""
+    global GROUND_PLANE_DEPTH_MM
+    pos = np.asarray(positions, float)
+    gp_saved, GROUND_PLANE_DEPTH_MM = GROUND_PLANE_DEPTH_MM, M["ground_plane_depth_mm"]
+    try:
+        geometry = {0: ({0: 0}, pos[None, :, 0], pos[None, :, 1], pos[None, :, 2])}
+        cfg = pd.DataFrame({"pool": [0], "eval_id": [0]})
+        return lattice_predict(M["model"], M["zeta"], cfg, geometry, len(pos), M["model_of"], M["models"],
+                               M["k"], M["sgn"], n_basis(M["order"]))[0]
+    finally:
+        GROUND_PLANE_DEPTH_MM = gp_saved
 
 
 def save_poles_csv(path, models, sgn):

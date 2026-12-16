@@ -1095,6 +1095,8 @@ def main():
     # 4. Предсказания и ошибки
     print("  Ошибки (обучение / тест), взаимные S_ij:")
     r = obs["dist_mm"].to_numpy()
+    report_errors("линейно по всем x, y, th", y, T.linear_all_baseline(obs, geometry, thr, tr, True), tr, thr)
+    report_errors("линейно по x, y, th пары", y, T.linear_param_baseline(obs, thr, tr, True), tr, thr)
     report_errors("линейная регрессия, дБ", y, T.linreg_baseline(obs, model_of, sgn, lam, thr, tr, True), tr, thr)
     report_errors("1/r, подгонка уровня", y, T.distance_baseline(r, y, thr, tr, False), tr, thr)
     report_errors("A - B*10lg r", y, T.distance_baseline(r, y, thr, tr, True), tr, thr)
